@@ -188,6 +188,9 @@ transcribe-cpp = { version = "0.5.0", default-features = false, features = [
   "dynamic-backends",
   "vulkan",
 ] }
+# XDG Desktop Portal global shortcuts (compositor-owned key capture, the
+# Wayland-native path). The global_shortcuts feature gates the portal API.
+ashpd = { version = "0.14.3", features = ["global_shortcuts", "tokio"] }
 
 # TEMPORARY: tao pinned past 0.35.3 for the Wayland client-side-decorations fix
 # (tao #1218, fixes tauri #11856 — dead titlebar buttons after visible(false) →
