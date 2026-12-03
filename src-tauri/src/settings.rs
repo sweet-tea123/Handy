@@ -233,6 +233,9 @@ pub enum RecordingRetentionPeriod {
 pub enum KeyboardImplementation {
     Tauri,
     HandyKeys,
+    /// XDG Desktop Portal global shortcuts via ashpd (Linux; the compositor
+    /// owns key capture — the Wayland-native path).
+    Ashpd,
     /// No built-in global shortcuts; trigger Handy via CLI flags or signals
     /// (e.g. from a Wayland compositor keybinding).
     None,
