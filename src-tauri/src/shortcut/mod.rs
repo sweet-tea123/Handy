@@ -12,6 +12,8 @@
 mod handler;
 pub mod handy_keys;
 pub mod tauri_impl;
+// XDG portal backend; the file stubs itself out on non-Linux platforms.
+pub mod ashpd_impl;
 
 use log::{debug, error, info, warn};
 use serde::Serialize;
@@ -53,6 +55,9 @@ pub fn init_shortcuts(app: &AppHandle) {
 
                 tauri_impl::init_shortcuts(app);
             }
+        }
+        KeyboardImplementation::Ashpd => {
+            ashpd_impl::init_shortcuts(app);
         }
         KeyboardImplementation::None => {
             info!("Built-in keyboard shortcuts disabled; use CLI flags or signals");
@@ -139,6 +144,7 @@ pub fn register_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<()
     match settings.keyboard_implementation {
         KeyboardImplementation::Tauri => tauri_impl::register_shortcut(app, binding),
         KeyboardImplementation::HandyKeys => handy_keys::register_shortcut(app, binding),
+        KeyboardImplementation::Ashpd => ashpd_impl::register_shortcut(app, binding),
         KeyboardImplementation::None => Ok(()),
     }
 }
@@ -149,6 +155,7 @@ pub fn unregister_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<
     match settings.keyboard_implementation {
         KeyboardImplementation::Tauri => tauri_impl::unregister_shortcut(app, binding),
         KeyboardImplementation::HandyKeys => handy_keys::unregister_shortcut(app, binding),
+        KeyboardImplementation::Ashpd => ashpd_impl::unregister_shortcut(app, binding),
         KeyboardImplementation::None => Ok(()),
     }
 }
@@ -258,6 +265,13 @@ pub fn change_binding(
     settings::write_settings(&app, settings);
     crate::secure_input::reconcile_fallback(&app);
 
+    // The portal binds shortcuts as a batch: rebuild so the change lands.
+    if get_settings(&app).keyboard_implementation == KeyboardImplementation::Ashpd {
+        if let Err(e) = ashpd_impl::rebuild_session() {
+            error!("Failed to rebuild XDG shortcut session: {}", e);
+        }
+    }
+
     // Return the updated binding
     Ok(BindingResponse {
         success: true,
@@ -289,6 +303,14 @@ pub fn reset_binding(app: AppHandle, id: String) -> Result<BindingResponse, Stri
 /// mid-capture. The "cancel" binding is untouched: it is managed dynamically
 /// by the recording lifecycle.
 pub fn suspend_all_shortcuts(app: &AppHandle) {
+    // The portal suspends as a whole: close the session so no shortcut can
+    // fire (or swallow keys) while the user records a new one.
+    if get_settings(app).keyboard_implementation == KeyboardImplementation::Ashpd {
+        if let Err(e) = ashpd_impl::suspend_shortcuts() {
+            debug!("suspend_all_shortcuts: could not suspend XDG session: {}", e);
+        }
+        return;
+    }
     for (id, binding) in settings::get_bindings(app) {
         if id == "cancel" {
             continue;
@@ -307,6 +329,12 @@ pub fn suspend_all_shortcuts(app: &AppHandle) {
 /// implementations, so this is idempotent and safe on every exit path.
 pub fn resume_all_shortcuts(app: &AppHandle) {
     let settings = get_settings(app);
+    if settings.keyboard_implementation == KeyboardImplementation::Ashpd {
+        if let Err(e) = ashpd_impl::resume_shortcuts() {
+            debug!("resume_all_shortcuts: could not resume XDG session: {}", e);
+        }
+        return;
+    }
     for (id, binding) in &settings.bindings {
         if id == "cancel" {
             continue;
@@ -379,6 +407,12 @@ pub fn change_keyboard_implementation_setting(
     // Unregister all shortcuts from the current implementation
     unregister_all_shortcuts(&app, current_impl);
 
+    // Leaving the portal backend: its unregister calls are no-ops, so close
+    // the session explicitly or its shortcuts would keep firing.
+    if current_impl == KeyboardImplementation::Ashpd {
+        let _ = ashpd_impl::suspend_shortcuts();
+    }
+
     // Update the setting
     let mut settings = settings::get_settings(&app);
     settings.keyboard_implementation = new_impl;
@@ -402,6 +436,15 @@ pub fn change_keyboard_implementation_setting(
 
     // Register all shortcuts with new implementation, resetting invalid ones
     let reset_bindings = register_all_shortcuts_for_implementation(&app, new_impl);
+
+    // Start (first switch) or wake (later switch) the portal backend, then
+    // bind the validated set. Resume rebuilds only if a session was suspended.
+    if new_impl == KeyboardImplementation::Ashpd {
+        ashpd_impl::init_shortcuts(&app);
+        if let Err(e) = ashpd_impl::resume_shortcuts() {
+            error!("Failed to resume XDG shortcut session: {}", e);
+        }
+    }
     crate::secure_input::reconcile_fallback(&app);
 
     // Emit event to notify frontend of the change
@@ -430,6 +473,7 @@ pub fn get_keyboard_implementation(app: AppHandle) -> String {
     match settings.keyboard_implementation {
         KeyboardImplementation::Tauri => "tauri".to_string(),
         KeyboardImplementation::HandyKeys => "handy_keys".to_string(),
+        KeyboardImplementation::Ashpd => "ashpd".to_string(),
         KeyboardImplementation::None => "none".to_string(),
     }
 }
@@ -446,6 +490,7 @@ fn validate_shortcut_for_implementation(
     match implementation {
         KeyboardImplementation::Tauri => tauri_impl::validate_shortcut(raw),
         KeyboardImplementation::HandyKeys => handy_keys::validate_shortcut(raw),
+        KeyboardImplementation::Ashpd => ashpd_impl::validate_shortcut(raw),
         KeyboardImplementation::None => Ok(()),
     }
 }
@@ -455,6 +500,7 @@ fn parse_keyboard_implementation(s: &str) -> KeyboardImplementation {
     match s {
         "tauri" => KeyboardImplementation::Tauri,
         "handy_keys" => KeyboardImplementation::HandyKeys,
+        "ashpd" => KeyboardImplementation::Ashpd,
         "none" => KeyboardImplementation::None,
         other => {
             warn!(
@@ -479,6 +525,7 @@ fn unregister_all_shortcuts(app: &AppHandle, implementation: KeyboardImplementat
         let result = match implementation {
             KeyboardImplementation::Tauri => tauri_impl::unregister_shortcut(app, binding),
             KeyboardImplementation::HandyKeys => handy_keys::unregister_shortcut(app, binding),
+            KeyboardImplementation::Ashpd => ashpd_impl::unregister_shortcut(app, binding),
             KeyboardImplementation::None => Ok(()),
         };
 
@@ -538,6 +585,7 @@ fn register_all_shortcuts_for_implementation(
         let result = match implementation {
             KeyboardImplementation::Tauri => tauri_impl::register_shortcut(app, binding),
             KeyboardImplementation::HandyKeys => handy_keys::register_shortcut(app, binding),
+            KeyboardImplementation::Ashpd => ashpd_impl::register_shortcut(app, binding),
             KeyboardImplementation::None => Ok(()),
         };
 
@@ -1122,6 +1170,12 @@ pub fn change_post_process_enabled_setting(app: AppHandle, enabled: bool) -> Res
             let _ = register_shortcut(&app, binding);
         } else {
             let _ = unregister_shortcut(&app, binding);
+        }
+    }
+
+    if settings.keyboard_implementation == KeyboardImplementation::Ashpd {
+        if let Err(e) = ashpd_impl::rebuild_session() {
+            error!("Failed to rebuild XDG shortcut session: {}", e);
         }
     }
 
