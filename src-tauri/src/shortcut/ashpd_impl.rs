@@ -178,7 +178,7 @@ mod linux_impl {
             }
         };
 
-        match request.response().await {
+        match request.response() {
             Ok(_) => {
                 info!("XDG Global Shortcuts session created and bound.");
                 Some(session)
@@ -241,31 +241,29 @@ mod linux_impl {
         let mut current_session: Option<Session<GlobalShortcuts>> = None;
         let mut is_suspended = false;
 
-        let act_proxy = proxy.clone();
         let act_app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            match act_proxy.receive_activated().await {
-                Ok(mut stream) => {
+        match proxy.receive_activated().await {
+            Ok(mut stream) => {
+                tauri::async_runtime::spawn(async move {
                     while let Some(sig) = stream.next().await {
                         dispatch_event(&act_app, sig.shortcut_id(), true);
                     }
-                }
-                Err(e) => error!("Failed to subscribe to XDG Activated signal: {e}"),
+                });
             }
-        });
+            Err(e) => error!("Failed to subscribe to XDG Activated signal: {e}"),
+        }
 
-        let deact_proxy = proxy.clone();
         let deact_app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            match deact_proxy.receive_deactivated().await {
-                Ok(mut stream) => {
+        match proxy.receive_deactivated().await {
+            Ok(mut stream) => {
+                tauri::async_runtime::spawn(async move {
                     while let Some(sig) = stream.next().await {
                         dispatch_event(&deact_app, sig.shortcut_id(), false);
                     }
-                }
-                Err(e) => error!("Failed to subscribe to XDG Deactivated signal: {e}"),
+                });
             }
-        });
+            Err(e) => error!("Failed to subscribe to XDG Deactivated signal: {e}"),
+        }
 
         rebuild_session_internal(&app, &proxy, &mut current_session).await;
 
