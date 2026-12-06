@@ -307,7 +307,10 @@ pub fn suspend_all_shortcuts(app: &AppHandle) {
     // fire (or swallow keys) while the user records a new one.
     if get_settings(app).keyboard_implementation == KeyboardImplementation::Ashpd {
         if let Err(e) = ashpd_impl::suspend_shortcuts() {
-            debug!("suspend_all_shortcuts: could not suspend XDG session: {}", e);
+            debug!(
+                "suspend_all_shortcuts: could not suspend XDG session: {}",
+                e
+            );
         }
         return;
     }
