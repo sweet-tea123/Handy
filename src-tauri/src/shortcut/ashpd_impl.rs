@@ -321,7 +321,9 @@ mod linux_impl {
     }
 
     fn send_command(cmd: Command) -> Result<(), String> {
-        let slot = COMMAND_TX.lock().map_err(|_| "Failed to lock command sender")?;
+        let slot = COMMAND_TX
+            .lock()
+            .map_err(|_| "Failed to lock command sender")?;
         slot.as_ref()
             .ok_or_else(|| "XDG shortcut backend is not initialized".to_string())?
             .send(cmd)
@@ -342,11 +344,13 @@ mod linux_impl {
         }
 
         let known_modifiers = [
-            "ctrl", "control", "shift", "alt", "option", "meta", "command", "cmd", "super",
-            "win", "windows",
+            "ctrl", "control", "shift", "alt", "option", "meta", "command", "cmd", "super", "win",
+            "windows",
         ];
 
-        let main_key = parts.last().expect("non-empty check above guarantees a part");
+        let main_key = parts
+            .last()
+            .expect("non-empty check above guarantees a part");
         if known_modifiers.contains(&main_key.as_str()) {
             return Err("XDG shortcuts must include a main key (letter, number, F-key, etc.) in addition to modifiers".into());
         }
