@@ -33,7 +33,7 @@ jobs:
         run: bun install
 
       - name: Build Linux binary (via deb bundle for correct usr/ structure)
-        run: bun run tauri build -- --bundles deb
+        run: bun run tauri build --bundles deb
 
       - name: Unwrap .deb into clean tarball
         run: |
