@@ -15,9 +15,18 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Regenerate Cargo.lock
+      # Start from main's pins so the lock stays aligned with upstream and any
+      # accidental drift is repaired. cargo fetch preserves whatever is already
+      # locked, so without this a previously bumped lock would stay bumped.
+      - name: Restore Cargo.lock from main
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 origin main
+          git checkout FETCH_HEAD -- src-tauri/Cargo.lock
+
+      - name: Add new dependencies to Cargo.lock
         working-directory: src-tauri
-        run: cargo generate-lockfile
+        run: cargo fetch
 
       - name: Commit and push if changed
         run: |
