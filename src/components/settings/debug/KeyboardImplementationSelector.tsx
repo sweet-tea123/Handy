@@ -12,7 +12,9 @@ const KEYBOARD_IMPLEMENTATION_OPTIONS: DropdownOption[] = [
   { value: "handy_keys", label: "Handy Keys" },
   // Linux only: the portal lets the compositor own key capture and notify
   // Handy — the secure Wayland-native path.
-  ...(type() === "linux" ? [{ value: "ashpd", label: "XDG Portal (Wayland)" }] : []),
+  ...(type() === "linux"
+    ? [{ value: "ashpd", label: "XDG Portal (Wayland)" }]
+    : []),
   // Linux only: for Wayland, where the compositor owns keybindings and
   // triggers Handy via `handy --toggle-transcription`.
   ...(type() === "linux" ? [{ value: "none", label: "None" }] : []),
