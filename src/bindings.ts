@@ -1244,6 +1244,11 @@ export type KeyboardDiagnosticReport = { secure_input_enabled: boolean; culprit_
 key_down: number; key_up: number; flags_changed: number; mouse: number; duration_ms: number }
 export type KeyboardImplementation = "tauri" | "handy_keys" | 
 /**
+ * XDG Desktop Portal global shortcuts via ashpd (Linux; the compositor
+ * owns key capture — the Wayland-native path).
+ */
+"ashpd" | 
+/**
  * No built-in global shortcuts; trigger Handy via CLI flags or signals
  * (e.g. from a Wayland compositor keybinding).
  */
