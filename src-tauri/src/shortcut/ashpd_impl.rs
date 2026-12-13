@@ -11,6 +11,18 @@
 //! whenever bindings change. mod.rs triggers rebuild_session() explicitly
 //! AFTER settings are written to disk.
 //!
+//! Host identity: xdg-desktop-portal >= 1.21 refuses CreateSession without an
+//! app id, and >= 1.20 expects non-sandboxed apps to declare one through
+//! org.freedesktop.host.portal.Registry. We register on a private connection
+//! before any portal call, so nothing else in the process can make us "too
+//! late". The id must be backed by an installed com.pais.handy.desktop.
+//!
+//! Failure policy: the user's backend choice is never rewritten and we never
+//! auto-switch implementations. Bind failures are logged and retried on the
+//! next rebuild; only infrastructure failures (D-Bus / portal unavailable)
+//! stop the task, with a clear log. Switching backends stays the user's
+//! decision in Settings.
+//!
 //! On non-Linux platforms this module compiles as stubs that fall back to
 //! the Tauri implementation, so the dispatcher in mod.rs needs no
 //! platform-specific match arms.
@@ -18,15 +30,43 @@
 #[cfg(target_os = "linux")]
 mod linux_impl {
     use ashpd::desktop::global_shortcuts::{BindShortcutsOptions, GlobalShortcuts, NewShortcut};
-    use ashpd::desktop::{CreateSessionOptions, Session};
+    use ashpd::desktop::{CreateSessionOptions, ResponseError, Session};
+    use ashpd::{register_host_app_with_connection, AppID, Error as AshpdError};
     use futures_util::StreamExt;
     use log::{debug, error, info, warn};
     use std::sync::Mutex;
     use tauri::AppHandle;
     use tokio::sync::mpsc;
 
-    use crate::settings::{self, get_settings, KeyboardImplementation, ShortcutBinding};
+    use crate::settings::{get_settings, ShortcutBinding};
     use crate::shortcut::handler::handle_shortcut_event;
+
+    /// Reverse-DNS app id, matching tauri.conf.json's `identifier` and the
+    /// installed com.pais.handy.desktop. "Handy" is not a valid AppID.
+    const PORTAL_APP_ID: &str = "com.pais.handy";
+
+    /// Handy's modifier aliases mapped to the shortcuts-spec names. Single
+    /// source of truth for both formatting and validation.
+    const MODIFIERS: &[(&str, &str)] = &[
+        ("ctrl", "CTRL"),
+        ("control", "CTRL"),
+        ("shift", "SHIFT"),
+        ("alt", "ALT"),
+        ("option", "ALT"),
+        ("super", "LOGO"),
+        ("win", "LOGO"),
+        ("windows", "LOGO"),
+        ("cmd", "LOGO"),
+        ("command", "LOGO"),
+        ("meta", "LOGO"),
+    ];
+
+    fn canonical_modifier(part: &str) -> Option<&'static str> {
+        MODIFIERS
+            .iter()
+            .find(|(alias, _)| *alias == part)
+            .map(|(_, canonical)| *canonical)
+    }
 
     enum Command {
         RebuildSession,
@@ -38,9 +78,20 @@ mod linux_impl {
     /// so a failed task can clear it, allowing a later runtime switch back.
     static COMMAND_TX: Mutex<Option<mpsc::UnboundedSender<Command>>> = Mutex::new(None);
 
+    /// Outcome of one bind attempt. A user declining the portal dialog is not
+    /// a malfunction and must not be treated as a backend failure.
+    enum BindOutcome {
+        Bound(Session<GlobalShortcuts>),
+        Declined,
+        Failed(String),
+    }
+
     /// Translate a Handy binding string into the XDG shortcuts-spec format:
-    /// xkbcommon modifier names and keysym names (no XKB_KEY_ prefix), joined
-    /// by '+'. E.g. "ctrl+alt+space" -> "Ctrl+Alt+space".
+    /// uppercase modifier names, xkbcommon keysym names (no XKB_KEY_ prefix)
+    /// for the key, joined by '+'. E.g. "ctrl+alt+space" -> "CTRL+ALT+space".
+    ///
+    /// Keys stay lowercase: the spec limits shortcuts to the base layer, and
+    /// XKB_KEY_a is `a`. Verified against a working portal client.
     ///
     /// Returns an empty String when the binding cannot be expressed; the
     /// portal then offers its own configuration UI instead of a wrong trigger.
@@ -56,15 +107,9 @@ mod linux_impl {
 
         let mut translated: Vec<String> = Vec::with_capacity(parts.len());
         for modifier in modifiers {
-            let mapped = match modifier.to_lowercase().as_str() {
-                "ctrl" | "control" => "Ctrl",
-                "shift" => "Shift",
-                "alt" | "option" => "Alt",
-                "super" | "win" | "windows" | "cmd" | "command" | "meta" => "Super",
-                other => {
-                    warn!("xdg trigger: unsupported modifier '{other}' in '{binding}'");
-                    return String::new();
-                }
+            let Some(mapped) = canonical_modifier(&modifier.to_lowercase()) else {
+                warn!("xdg trigger: unsupported modifier '{modifier}' in '{binding}'");
+                return String::new();
             };
             if !translated.iter().any(|t| t == mapped) {
                 translated.push(mapped.to_string());
@@ -75,7 +120,6 @@ mod linux_impl {
         let main_key = match key_lower.as_str() {
             "enter" | "return" => "Return".to_string(),
             "esc" | "escape" => "Escape".to_string(),
-            "space" => "space".to_string(), // xkbcommon keysym is lowercase
             "tab" => "Tab".to_string(),
             "backspace" => "BackSpace".to_string(),
             "delete" | "del" => "Delete".to_string(),
@@ -96,12 +140,10 @@ mod linux_impl {
                 if let Some(number) = key_lower.strip_prefix('f') {
                     match number.parse::<u8>() {
                         Ok(n) if (1..=35).contains(&n) => format!("F{n}"),
-                        _ => key.to_string(),
+                        _ => key_lower,
                     }
-                } else if key.chars().count() == 1 {
-                    key.to_uppercase()
                 } else {
-                    key.to_string()
+                    key_lower
                 }
             }
         };
@@ -110,8 +152,11 @@ mod linux_impl {
         translated.join("+")
     }
 
-    /// Initialize the portal-backed shortcuts. On failure, fall back to the
-    /// Tauri implementation and persist the fallback (mirroring handy-keys).
+    /// Initialize the portal-backed shortcuts. Failure policy: never rewrite
+    /// the user's backend choice and never auto-switch implementations. If the
+    /// portal infrastructure is unavailable the task logs clearly and stops;
+    /// the user can pick another backend in Settings (switching away and back
+    /// retries this one).
     pub fn init_shortcuts(app: &AppHandle) {
         let mut slot = COMMAND_TX.lock().unwrap_or_else(|e| e.into_inner());
         if slot.as_ref().is_some_and(|tx| !tx.is_closed()) {
@@ -123,19 +168,16 @@ mod linux_impl {
 
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
-            if let Err(e) = run_portal(app.clone(), rx).await {
-                error!("XDG Global Shortcuts portal unavailable: {e}");
+            if let Err(e) = run_portal(app, rx).await {
+                error!("XDG Global Shortcuts portal backend stopped: {e}");
+                error!(
+                    "Shortcuts are inactive. Pick a different keyboard backend in \
+                     Settings, or switch away and back to retry the portal."
+                );
                 // Clear the dead sender so a later switch back can retry.
                 if let Ok(mut slot) = COMMAND_TX.lock() {
                     *slot = None;
                 }
-                let mut settings = get_settings(&app);
-                if settings.keyboard_implementation == KeyboardImplementation::Ashpd {
-                    warn!("Falling back to Tauri global shortcut implementation and saving fallback to settings");
-                    settings.keyboard_implementation = KeyboardImplementation::Tauri;
-                    settings::write_settings(&app, settings);
-                }
-                crate::shortcut::tauri_impl::init_shortcuts(&app);
             }
         });
     }
@@ -145,13 +187,10 @@ mod linux_impl {
     async fn bind_session(
         bindings: &[ShortcutBinding],
         proxy: &GlobalShortcuts,
-    ) -> Option<Session<GlobalShortcuts>> {
+    ) -> BindOutcome {
         let session = match proxy.create_session(CreateSessionOptions::default()).await {
             Ok(s) => s,
-            Err(e) => {
-                error!("Failed to create XDG session: {e}");
-                return None;
-            }
+            Err(e) => return BindOutcome::Failed(format!("failed to create XDG session: {e}")),
         };
 
         let shortcuts: Vec<NewShortcut> = bindings
@@ -172,21 +211,27 @@ mod linux_impl {
             .await
         {
             Ok(req) => req,
-            Err(e) => {
-                error!("Failed to bind XDG shortcuts: {e}");
-                return None;
-            }
+            Err(e) => return BindOutcome::Failed(format!("failed to bind XDG shortcuts: {e}")),
         };
 
         match request.response() {
-            Ok(_) => {
-                info!("XDG Global Shortcuts session created and bound.");
-                Some(session)
+            Ok(bound) => {
+                // The portal tells us what it actually understood; this is how
+                // trigger-format problems become visible instead of silent.
+                for shortcut in bound.shortcuts() {
+                    info!(
+                        "XDG bound shortcut '{}': {}",
+                        shortcut.id(),
+                        shortcut.trigger_description()
+                    );
+                }
+                if bound.shortcuts().is_empty() {
+                    warn!("XDG portal bound no shortcuts (empty response)");
+                }
+                BindOutcome::Bound(session)
             }
-            Err(e) => {
-                error!("XDG Portal rejected shortcut binding or failed: {e}");
-                None
-            }
+            Err(AshpdError::Response(ResponseError::Cancelled)) => BindOutcome::Declined,
+            Err(e) => BindOutcome::Failed(format!("XDG portal rejected shortcut binding: {e}")),
         }
     }
 
@@ -194,7 +239,7 @@ mod linux_impl {
         app: &AppHandle,
         proxy: &GlobalShortcuts,
         current_session: &mut Option<Session<GlobalShortcuts>>,
-    ) {
+    ) -> Result<(), String> {
         let settings = get_settings(app);
         let current_bindings: Vec<ShortcutBinding> = settings
             .bindings
@@ -213,7 +258,26 @@ mod linux_impl {
                 error!("Failed to close old XDG session: {e}");
             }
         }
-        *current_session = bind_session(&current_bindings, proxy).await;
+
+        if current_bindings.is_empty() {
+            debug!("No XDG shortcuts to bind; skipping session creation");
+            return Ok(());
+        }
+
+        match bind_session(&current_bindings, proxy).await {
+            BindOutcome::Bound(session) => {
+                *current_session = Some(session);
+                Ok(())
+            }
+            BindOutcome::Declined => {
+                warn!(
+                    "User declined the XDG shortcut dialog; shortcuts stay inactive until the \
+                     backend is re-selected or a binding is re-recorded"
+                );
+                Ok(())
+            }
+            BindOutcome::Failed(e) => Err(e),
+        }
     }
 
     /// Forward one portal signal into the shared handler. The portal reports
@@ -235,61 +299,91 @@ mod linux_impl {
         app: AppHandle,
         mut rx: mpsc::UnboundedReceiver<Command>,
     ) -> Result<(), String> {
-        let proxy = GlobalShortcuts::new()
+        // A private connection guarantees our registration is the first portal
+        // call on it, and each task run gets a fresh connection, satisfying the
+        // Registry's "at most once per connection" rule.
+        let connection = ashpd::zbus::Connection::session()
+            .await
+            .map_err(|e| format!("failed to open D-Bus session connection: {e}"))?;
+
+        let app_id = AppID::try_from(PORTAL_APP_ID)
+            .map_err(|e| format!("invalid portal app id '{PORTAL_APP_ID}': {e}"))?;
+
+        // Non-fatal: portals older than 1.20 have no Registry interface and
+        // derive the app id from the systemd scope instead.
+        match register_host_app_with_connection(connection.clone(), app_id).await {
+            Ok(()) => info!("Registered host app id '{PORTAL_APP_ID}' with the XDG portal"),
+            Err(e) => warn!("Could not register host app id with the XDG portal (continuing): {e}"),
+        }
+
+        let proxy = GlobalShortcuts::with_connection(connection)
             .await
             .map_err(|e| format!("failed to create GlobalShortcuts proxy: {e}"))?;
+
+        let mut activated = proxy
+            .receive_activated()
+            .await
+            .map_err(|e| format!("failed to subscribe to XDG Activated signal: {e}"))?;
+        let mut deactivated = proxy
+            .receive_deactivated()
+            .await
+            .map_err(|e| format!("failed to subscribe to XDG Deactivated signal: {e}"))?;
+
         let mut current_session: Option<Session<GlobalShortcuts>> = None;
         let mut is_suspended = false;
 
-        let act_app = app.clone();
-        match proxy.receive_activated().await {
-            Ok(mut stream) => {
-                tauri::async_runtime::spawn(async move {
-                    while let Some(sig) = stream.next().await {
-                        dispatch_event(&act_app, sig.shortcut_id(), true);
-                    }
-                });
-            }
-            Err(e) => error!("Failed to subscribe to XDG Activated signal: {e}"),
+        // Bind failures are not fatal: log and keep the task alive so a later
+        // rebuild (binding change / resume) can retry without user intervention.
+        if let Err(e) = rebuild_session_internal(&app, &proxy, &mut current_session).await {
+            error!(
+                "Initial XDG shortcut bind failed: {e}. Shortcuts are inactive; will retry \
+                 when bindings change or the backend is re-selected."
+            );
         }
 
-        let deact_app = app.clone();
-        match proxy.receive_deactivated().await {
-            Ok(mut stream) => {
-                tauri::async_runtime::spawn(async move {
-                    while let Some(sig) = stream.next().await {
-                        dispatch_event(&deact_app, sig.shortcut_id(), false);
-                    }
-                });
-            }
-            Err(e) => error!("Failed to subscribe to XDG Deactivated signal: {e}"),
-        }
-
-        rebuild_session_internal(&app, &proxy, &mut current_session).await;
-
-        while let Some(cmd) = rx.recv().await {
-            match cmd {
-                Command::RebuildSession => {
-                    // While suspended, skip: Resume rebuilds from the latest
-                    // settings anyway, so no change can be lost.
-                    if !is_suspended {
-                        rebuild_session_internal(&app, &proxy, &mut current_session).await;
-                    }
-                }
-                Command::Suspend => {
-                    if !is_suspended {
-                        is_suspended = true;
-                        if let Some(old_session) = current_session.take() {
-                            let _ = old_session.close().await;
+        // One loop owns the commands and both signal streams, so every listener
+        // dies with this task instead of being detached.
+        loop {
+            tokio::select! {
+                cmd = rx.recv() => match cmd {
+                    Some(Command::RebuildSession) => {
+                        // While suspended, skip: Resume rebuilds from the latest
+                        // settings anyway, so no change can be lost.
+                        if !is_suspended {
+                            if let Err(e) =
+                                rebuild_session_internal(&app, &proxy, &mut current_session).await
+                            {
+                                error!("XDG session rebuild failed: {e}; keeping backend alive for the next retry");
+                            }
                         }
                     }
-                }
-                Command::Resume => {
-                    if is_suspended {
-                        is_suspended = false;
-                        rebuild_session_internal(&app, &proxy, &mut current_session).await;
+                    Some(Command::Suspend) => {
+                        if !is_suspended {
+                            is_suspended = true;
+                            if let Some(old_session) = current_session.take() {
+                                let _ = old_session.close().await;
+                            }
+                        }
                     }
+                    Some(Command::Resume) => {
+                        if is_suspended {
+                            is_suspended = false;
+                            if let Err(e) =
+                                rebuild_session_internal(&app, &proxy, &mut current_session).await
+                            {
+                                error!("XDG session resume failed: {e}; keeping backend alive for the next retry");
+                            }
+                        }
+                    }
+                    None => break,
+                },
+                Some(sig) = activated.next() => {
+                    dispatch_event(&app, sig.shortcut_id(), true);
                 }
+                Some(sig) = deactivated.next() => {
+                    dispatch_event(&app, sig.shortcut_id(), false);
+                }
+                else => break,
             }
         }
         Ok(())
@@ -341,20 +435,15 @@ mod linux_impl {
             return Err(format!("Invalid shortcut '{raw}'"));
         }
 
-        let known_modifiers = [
-            "ctrl", "control", "shift", "alt", "option", "meta", "command", "cmd", "super", "win",
-            "windows",
-        ];
-
         let main_key = parts
             .last()
             .expect("non-empty check above guarantees a part");
-        if known_modifiers.contains(&main_key.as_str()) {
+        if canonical_modifier(main_key).is_some() {
             return Err("XDG shortcuts must include a main key (letter, number, F-key, etc.) in addition to modifiers".into());
         }
 
         for part in &parts[..parts.len() - 1] {
-            if !known_modifiers.contains(&part.as_str()) {
+            if canonical_modifier(part).is_none() {
                 return Err(format!(
                     "The '{part}' modifier is not supported by the XDG portal (side-specific keys like ctrl_right and fn cannot be expressed)"
                 ));
@@ -370,28 +459,34 @@ mod linux_impl {
 
         #[test]
         fn formats_the_linux_default_shortcuts() {
-            assert_eq!(format_xdg_trigger("ctrl+alt+space"), "Ctrl+Alt+space");
+            assert_eq!(format_xdg_trigger("ctrl+alt+space"), "CTRL+ALT+space");
             assert_eq!(
                 format_xdg_trigger("ctrl+alt+shift+space"),
-                "Ctrl+Alt+Shift+space"
+                "CTRL+ALT+SHIFT+space"
             );
             assert_eq!(format_xdg_trigger("escape"), "Escape");
         }
 
         #[test]
-        fn translates_aliases_to_xkbcommon_names() {
-            assert_eq!(format_xdg_trigger("cmd+enter"), "Super+Return");
-            assert_eq!(format_xdg_trigger("option+shift+a"), "Alt+Shift+A");
-            assert_eq!(format_xdg_trigger("ctrl+shift+esc"), "Ctrl+Shift+Escape");
-            assert_eq!(format_xdg_trigger("super+tab"), "Super+Tab");
+        fn translates_aliases_to_spec_names() {
+            assert_eq!(format_xdg_trigger("cmd+enter"), "LOGO+Return");
+            assert_eq!(format_xdg_trigger("option+shift+a"), "ALT+SHIFT+a");
+            assert_eq!(format_xdg_trigger("ctrl+shift+esc"), "CTRL+SHIFT+Escape");
+            assert_eq!(format_xdg_trigger("super+tab"), "LOGO+Tab");
         }
 
         #[test]
         fn formats_special_and_function_keys() {
             assert_eq!(format_xdg_trigger("f13"), "F13");
-            assert_eq!(format_xdg_trigger("ctrl+pageup"), "Ctrl+Page_Up");
+            assert_eq!(format_xdg_trigger("ctrl+pageup"), "CTRL+Page_Up");
             assert_eq!(format_xdg_trigger("capslock"), "Caps_Lock");
-            assert_eq!(format_xdg_trigger("ctrl+backspace"), "Ctrl+BackSpace");
+            assert_eq!(format_xdg_trigger("ctrl+backspace"), "CTRL+BackSpace");
+        }
+
+        #[test]
+        fn keys_stay_on_the_base_layer() {
+            assert_eq!(format_xdg_trigger("ctrl+a"), "CTRL+a");
+            assert_eq!(format_xdg_trigger("ctrl+1"), "CTRL+1");
         }
 
         #[test]
