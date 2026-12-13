@@ -1,0 +1,15 @@
+# Portal identity alias. The XDG portal resolves a host app's id through
+# GDesktopAppInfo, which requires <app-id>.desktop to be installed. Tauri names
+# the generated entry after productName (Handy.desktop); the app id is the
+# reverse-DNS identifier (com.pais.handy). This hidden entry bridges the two.
+# NoDisplay keeps it out of menus. Do NOT use Hidden=true — that makes the
+# entry unresolvable and reintroduces "An app id is required".
+[Desktop Entry]
+Type=Application
+Name=Handy
+Comment=Voice dictation
+Exec=/usr/bin/handy
+Icon=handy
+Terminal=false
+Categories=Utility;
+NoDisplay=true
