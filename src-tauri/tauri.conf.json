@@ -47,7 +47,8 @@
       "deb": {
         "depends": ["libgtk-layer-shell0", "libssl3t64 | libssl3"],
         "files": {
-          "/usr/lib/Handy": "transcribe-libs"
+          "/usr/lib/Handy": "transcribe-libs",
+          "/usr/share/applications/com.pais.handy.desktop": "packaging/com.pais.handy.desktop"
         }
       },
       "rpm": {
@@ -56,7 +57,8 @@
           "type": "none"
         },
         "files": {
-          "/usr/lib/Handy": "transcribe-libs"
+          "/usr/lib/Handy": "transcribe-libs",
+          "/usr/share/applications/com.pais.handy.desktop": "packaging/com.pais.handy.desktop"
         }
       },
       "appimage": {
