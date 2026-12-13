@@ -184,10 +184,7 @@ mod linux_impl {
 
     /// Create a fresh session and bind the shortcut set to it. A session can
     /// only be bound once (per the portal spec), hence rebuild = new session.
-    async fn bind_session(
-        bindings: &[ShortcutBinding],
-        proxy: &GlobalShortcuts,
-    ) -> BindOutcome {
+    async fn bind_session(bindings: &[ShortcutBinding], proxy: &GlobalShortcuts) -> BindOutcome {
         let session = match proxy.create_session(CreateSessionOptions::default()).await {
             Ok(s) => s,
             Err(e) => return BindOutcome::Failed(format!("failed to create XDG session: {e}")),
