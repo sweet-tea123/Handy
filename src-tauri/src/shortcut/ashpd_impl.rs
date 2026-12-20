@@ -19,9 +19,10 @@
 //!
 //! Failure policy: the user's backend choice is never rewritten and we never
 //! auto-switch implementations. Bind failures are logged and retried on the
-//! next rebuild; only infrastructure failures (D-Bus / portal unavailable)
-//! stop the task, with a clear log. Switching backends stays the user's
-//! decision in Settings.
+//! next rebuild. Portal service restarts are detected via the bus name owner
+//! and re-registered automatically (capped for a flapping service).
+//! Infrastructure failures (D-Bus / portal unavailable) stop the task, with a
+//! clear log. Switching backends stays the user's decision in Settings.
 //!
 //! On non-Linux platforms this module compiles as stubs that fall back to
 //! the Tauri implementation, so the dispatcher in mod.rs needs no
@@ -44,6 +45,10 @@ mod linux_impl {
     /// Reverse-DNS app id, matching tauri.conf.json's `identifier` and the
     /// installed com.pais.handy.desktop. "Handy" is not a valid AppID.
     const PORTAL_APP_ID: &str = "com.pais.handy";
+
+    /// Upper bound on restarts in quick succession, so a flapping portal
+    /// cannot spin forever. Reset after a stable period.
+    const MAX_PORTAL_RESTARTS: u32 = 8;
 
     /// Handy's modifier aliases mapped to the shortcuts-spec names. Single
     /// source of truth for both formatting and validation.
@@ -84,6 +89,14 @@ mod linux_impl {
         Bound(Session<GlobalShortcuts>),
         Declined,
         Failed(String),
+    }
+
+    /// Why the portal task's inner loop ended.
+    enum PortalExit {
+        /// The portal service gained a new owner (it restarted): re-register.
+        Restart,
+        /// Command channel closed or signal streams ended: stop for good.
+        Closed,
     }
 
     /// Translate a Handy binding string into the XDG shortcuts-spec format:
@@ -168,16 +181,47 @@ mod linux_impl {
 
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
-            if let Err(e) = run_portal(app, rx).await {
-                error!("XDG Global Shortcuts portal backend stopped: {e}");
-                error!(
-                    "Shortcuts are inactive. Pick a different keyboard backend in \
-                     Settings, or switch away and back to retry the portal."
-                );
-                // Clear the dead sender so a later switch back can retry.
-                if let Ok(mut slot) = COMMAND_TX.lock() {
-                    *slot = None;
+            let mut rx = rx;
+            // Each run_portal call opens a fresh connection, which is exactly
+            // what re-registration needs, so a portal restart is handled by
+            // simply running it again. rx is borrowed, so queued commands live.
+            let mut restarts: u32 = 0;
+            let mut last_restart: Option<std::time::Instant> = None;
+            // Lives here so it survives a portal restart.
+            let mut is_suspended = false;
+            loop {
+                match run_portal(app.clone(), &mut rx, &mut is_suspended).await {
+                    Ok(PortalExit::Restart) => {
+                        // Count only restarts in quick succession; a portal that
+                        // has been stable is not flapping, so reset the count.
+                        if last_restart.is_some_and(|t| t.elapsed().as_secs() > 60) {
+                            restarts = 0;
+                        }
+                        last_restart = Some(std::time::Instant::now());
+                        restarts += 1;
+                        if restarts > MAX_PORTAL_RESTARTS {
+                            error!(
+                                "XDG portal restarted too many times; giving up. Switch \
+                                 the keyboard backend away and back to retry."
+                            );
+                            break;
+                        }
+                        info!("XDG portal service restarted; re-registering and rebinding");
+                    }
+                    Ok(PortalExit::Closed) => break,
+                    Err(e) => {
+                        error!("XDG Global Shortcuts portal backend stopped: {e}");
+                        error!(
+                            "Shortcuts are inactive. Pick a different keyboard backend in \
+                             Settings, or switch away and back to retry the portal."
+                        );
+                        break;
+                    }
                 }
+            }
+            // Clear the dead sender so a later switch back can retry.
+            if let Ok(mut slot) = COMMAND_TX.lock() {
+                *slot = None;
             }
         });
     }
@@ -294,8 +338,9 @@ mod linux_impl {
 
     async fn run_portal(
         app: AppHandle,
-        mut rx: mpsc::UnboundedReceiver<Command>,
-    ) -> Result<(), String> {
+        rx: &mut mpsc::UnboundedReceiver<Command>,
+        is_suspended: &mut bool,
+    ) -> Result<PortalExit, String> {
         // A private connection guarantees our registration is the first portal
         // call on it, and each task run gets a fresh connection, satisfying the
         // Registry's "at most once per connection" rule.
@@ -325,20 +370,26 @@ mod linux_impl {
             .receive_deactivated()
             .await
             .map_err(|e| format!("failed to subscribe to XDG Deactivated signal: {e}"))?;
+        let mut owner_changed = proxy
+            .receive_owner_changed()
+            .await
+            .map_err(|e| format!("failed to watch XDG portal owner: {e}"))?;
 
         let mut current_session: Option<Session<GlobalShortcuts>> = None;
-        let mut is_suspended = false;
 
         // Bind failures are not fatal: log and keep the task alive so a later
         // rebuild (binding change / resume) can retry without user intervention.
-        if let Err(e) = rebuild_session_internal(&app, &proxy, &mut current_session).await {
-            error!(
-                "Initial XDG shortcut bind failed: {e}. Shortcuts are inactive; will retry \
-                 when bindings change or the backend is re-selected."
-            );
+        // Skip the initial bind while suspended; Resume rebuilds from settings.
+        if !*is_suspended {
+            if let Err(e) = rebuild_session_internal(&app, &proxy, &mut current_session).await {
+                error!(
+                    "Initial XDG shortcut bind failed: {e}. Shortcuts are inactive; will retry \
+                     when bindings change or the backend is re-selected."
+                );
+            }
         }
 
-        // One loop owns the commands and both signal streams, so every listener
+        // One loop owns the commands and the signal streams, so every listener
         // dies with this task instead of being detached.
         loop {
             tokio::select! {
@@ -346,7 +397,7 @@ mod linux_impl {
                     Some(Command::RebuildSession) => {
                         // While suspended, skip: Resume rebuilds from the latest
                         // settings anyway, so no change can be lost.
-                        if !is_suspended {
+                        if !*is_suspended {
                             if let Err(e) =
                                 rebuild_session_internal(&app, &proxy, &mut current_session).await
                             {
@@ -355,16 +406,16 @@ mod linux_impl {
                         }
                     }
                     Some(Command::Suspend) => {
-                        if !is_suspended {
-                            is_suspended = true;
+                        if !*is_suspended {
+                            *is_suspended = true;
                             if let Some(old_session) = current_session.take() {
                                 let _ = old_session.close().await;
                             }
                         }
                     }
                     Some(Command::Resume) => {
-                        if is_suspended {
-                            is_suspended = false;
+                        if *is_suspended {
+                            *is_suspended = false;
                             if let Err(e) =
                                 rebuild_session_internal(&app, &proxy, &mut current_session).await
                             {
@@ -372,7 +423,7 @@ mod linux_impl {
                             }
                         }
                     }
-                    None => break,
+                    None => return Ok(PortalExit::Closed),
                 },
                 Some(sig) = activated.next() => {
                     dispatch_event(&app, sig.shortcut_id(), true);
@@ -380,10 +431,18 @@ mod linux_impl {
                 Some(sig) = deactivated.next() => {
                     dispatch_event(&app, sig.shortcut_id(), false);
                 }
-                else => break,
+                Some(owner) = owner_changed.next() => {
+                    // Some(..) = the portal name gained a new owner, so it
+                    // restarted and lost our registration; re-run setup on a
+                    // fresh connection. None = released; wait for it to return.
+                    if owner.is_some() {
+                        return Ok(PortalExit::Restart);
+                    }
+                    debug!("XDG portal name released; waiting for it to return");
+                }
+                else => return Ok(PortalExit::Closed),
             }
         }
-        Ok(())
     }
 
     /// No-op by design: the portal binds shortcuts as a batch. mod.rs calls
