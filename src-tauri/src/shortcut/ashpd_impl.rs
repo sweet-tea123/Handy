@@ -76,7 +76,6 @@ mod linux_impl {
     }
 
     enum Command {
-    enum Command {
         RebuildSession,
         Suspend,
         Resume,
