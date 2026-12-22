@@ -1,6 +1,8 @@
-import React, { useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { invoke } from "@tauri-apps/api/core";
 import { formatKeyCombination } from "../../lib/utils/keyboard";
+import { notify } from "@/stores/noticeStore";
 import { ResetButton } from "../ui/ResetButton";
 import { SettingContainer } from "../ui/SettingContainer";
 import { useSettings } from "../../hooks/useSettings";
@@ -37,6 +39,45 @@ export const ShortcutInput: React.FC<ShortcutInputProps> = ({
   const bindings = getSetting("bindings") || {};
 
   usePressAway(capturing, shortcutRef, cancel);
+
+  // The portal owns the real triggers. In portal mode the pill opens the
+  // portal's own assigner and shows what the compositor reported, and the reset
+  // button is hidden: resetting Handy's suggestion cannot change what the
+  // portal has already bound.
+  const isPortal = getSetting("keyboard_implementation") === "ashpd";
+  const [portalTrigger, setPortalTrigger] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isPortal) {
+      setPortalTrigger(null);
+      return;
+    }
+    let alive = true;
+    const load = () => {
+      invoke<string | null>("get_xdg_bound_description", { id: shortcutId })
+        .then((description) => {
+          if (alive) setPortalTrigger(description);
+        })
+        .catch(console.error);
+    };
+    load();
+    // The portal's dialog is a separate window; refocusing ours means it closed.
+    window.addEventListener("focus", load);
+    return () => {
+      alive = false;
+      window.removeEventListener("focus", load);
+    };
+  }, [isPortal, shortcutId]);
+
+  const openPortalAssigner = () => {
+    invoke("configure_xdg_shortcuts").catch((error) => {
+      notify({
+        title: t("settings.general.shortcut.errors.set", {
+          error: String(error),
+        }),
+      });
+    });
+  };
 
   // If still loading, show loading state
   if (isLoading) {
@@ -118,16 +159,20 @@ export const ShortcutInput: React.FC<ShortcutInputProps> = ({
         ) : (
           <div
             className="px-2 py-1 text-sm font-semibold bg-wash border border-line-strong hover:bg-logo-primary/10 rounded-md cursor-pointer hover:border-logo-primary"
-            onClick={start}
+            onClick={isPortal ? openPortalAssigner : start}
           >
-            {formatKeyCombination(binding.current_binding, osType)}
+            {isPortal && portalTrigger
+              ? portalTrigger
+              : formatKeyCombination(binding.current_binding, osType)}
           </div>
         )}
-        <ResetButton
-          ariaLabel={t("common.resetSetting", { setting: translatedName })}
-          onClick={() => resetBinding(shortcutId)}
-          disabled={isUpdating(`binding_${shortcutId}`)}
-        />
+        {!isPortal && (
+          <ResetButton
+            ariaLabel={t("common.resetSetting", { setting: translatedName })}
+            onClick={() => resetBinding(shortcutId)}
+            disabled={isUpdating(`binding_${shortcutId}`)}
+          />
+        )}
       </div>
     </SettingContainer>
   );
