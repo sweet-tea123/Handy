@@ -30,7 +30,9 @@
 
 #[cfg(target_os = "linux")]
 mod linux_impl {
-    use ashpd::desktop::global_shortcuts::{BindShortcutsOptions, GlobalShortcuts, NewShortcut};
+    use ashpd::desktop::global_shortcuts::{
+        BindShortcutsOptions, ConfigureShortcutsOptions, GlobalShortcuts, NewShortcut,
+    };
     use ashpd::desktop::{CreateSessionOptions, ResponseError, Session};
     use ashpd::{register_host_app_with_connection, AppID, Error as AshpdError};
     use futures_util::StreamExt;
@@ -74,14 +76,21 @@ mod linux_impl {
     }
 
     enum Command {
+    enum Command {
         RebuildSession,
         Suspend,
         Resume,
+        Configure,
     }
 
     /// Sender to the portal task. A Mutex<Option<..>> (rather than OnceLock)
     /// so a failed task can clear it, allowing a later runtime switch back.
     static COMMAND_TX: Mutex<Option<mpsc::UnboundedSender<Command>>> = Mutex::new(None);
+
+    /// Trigger descriptions the portal reported on the last successful bind.
+    /// The portal owns the real triggers, so this is what the UI should show
+    /// rather than Handy's last suggested combo.
+    static BOUND_DESCRIPTIONS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
     /// Outcome of one bind attempt. A user declining the portal dialog is not
     /// a malfunction and must not be treated as a backend failure.
@@ -259,12 +268,20 @@ mod linux_impl {
             Ok(bound) => {
                 // The portal tells us what it actually understood; this is how
                 // trigger-format problems become visible instead of silent.
+                let mut reported = Vec::new();
                 for shortcut in bound.shortcuts() {
                     info!(
                         "XDG bound shortcut '{}': {}",
                         shortcut.id(),
                         shortcut.trigger_description()
                     );
+                    reported.push((
+                        shortcut.id().to_string(),
+                        shortcut.trigger_description().to_string(),
+                    ));
+                }
+                if let Ok(mut slot) = BOUND_DESCRIPTIONS.lock() {
+                    *slot = reported;
                 }
                 if bound.shortcuts().is_empty() {
                     warn!("XDG portal bound no shortcuts (empty response)");
@@ -374,6 +391,10 @@ mod linux_impl {
             .receive_owner_changed()
             .await
             .map_err(|e| format!("failed to watch XDG portal owner: {e}"))?;
+        let mut shortcuts_changed = proxy
+            .receive_shortcuts_changed()
+            .await
+            .map_err(|e| format!("failed to subscribe to XDG ShortcutsChanged signal: {e}"))?;
 
         let mut current_session: Option<Session<GlobalShortcuts>> = None;
 
@@ -423,6 +444,28 @@ mod linux_impl {
                             }
                         }
                     }
+                    Some(Command::Configure) => {
+                        // The portal owns the triggers; this reopens its own
+                        // configuration UI so the user can reassign them.
+                        match current_session.as_ref() {
+                            Some(session) => {
+                                if let Err(e) = proxy
+                                    .configure_shortcuts(
+                                        session,
+                                        None,
+                                        ConfigureShortcutsOptions::default(),
+                                    )
+                                    .await
+                                {
+                                    error!("Failed to open XDG shortcut configuration: {e}");
+                                }
+                            }
+                            None => warn!(
+                                "No XDG session to configure; re-select the backend or \
+                                 change a binding first"
+                            ),
+                        }
+                    }
                     None => return Ok(PortalExit::Closed),
                 },
                 Some(sig) = activated.next() => {
@@ -430,6 +473,22 @@ mod linux_impl {
                 }
                 Some(sig) = deactivated.next() => {
                     dispatch_event(&app, sig.shortcut_id(), false);
+                }
+                Some(changed) = shortcuts_changed.next() => {
+                    // The user reassigned triggers in the portal's own UI. It may
+                    // report only the changed subset, so upsert by id rather than
+                    // replacing, or unchanged entries would be dropped.
+                    if let Ok(mut slot) = BOUND_DESCRIPTIONS.lock() {
+                        for shortcut in changed.shortcuts() {
+                            let id = shortcut.id().to_string();
+                            let description = shortcut.trigger_description().to_string();
+                            match slot.iter().position(|(existing, _)| *existing == id) {
+                                Some(index) => slot[index].1 = description,
+                                None => slot.push((id, description)),
+                            }
+                        }
+                    }
+                    debug!("XDG shortcuts changed in the portal; updated reported triggers");
                 }
                 Some(owner) = owner_changed.next() => {
                     // Some(..) = the portal name gained a new owner, so it
@@ -466,6 +525,22 @@ mod linux_impl {
 
     pub fn resume_shortcuts() -> Result<(), String> {
         send_command(Command::Resume)
+    }
+
+    /// Reopen the portal's shortcut configuration UI so the user can reassign
+    /// the triggers it owns.
+    pub fn configure_shortcuts() -> Result<(), String> {
+        send_command(Command::Configure)
+    }
+
+    /// The trigger description the portal reported for a shortcut, if any.
+    pub fn bound_description(shortcut_id: &str) -> Option<String> {
+        BOUND_DESCRIPTIONS
+            .lock()
+            .ok()?
+            .iter()
+            .find(|(id, _)| id == shortcut_id)
+            .map(|(_, description)| description.clone())
     }
 
     fn send_command(cmd: Command) -> Result<(), String> {
@@ -610,6 +685,14 @@ mod other_platforms {
 
     pub fn resume_shortcuts() -> Result<(), String> {
         Ok(())
+    }
+
+    pub fn configure_shortcuts() -> Result<(), String> {
+        Err("The XDG portal backend is only available on Linux".into())
+    }
+
+    pub fn bound_description(_shortcut_id: &str) -> Option<String> {
+        None
     }
 
     pub fn validate_shortcut(_raw: &str) -> Result<(), String> {
