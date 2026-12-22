@@ -298,6 +298,22 @@ pub fn reset_binding(app: AppHandle, id: String) -> Result<BindingResponse, Stri
     change_binding(app, id, binding.default_binding)
 }
 
+/// Reopen the XDG portal's shortcut configuration UI. Only meaningful while the
+/// portal backend is selected; the portal owns the actual triggers.
+#[tauri::command]
+#[specta::specta]
+pub fn configure_xdg_shortcuts() -> Result<(), String> {
+    ashpd_impl::configure_shortcuts()
+}
+
+/// The trigger description the portal reported for a binding, if it has bound
+/// one. Lets the UI show what the compositor actually owns.
+#[tauri::command]
+#[specta::specta]
+pub fn get_xdg_bound_description(id: String) -> Option<String> {
+    ashpd_impl::bound_description(&id)
+}
+
 /// Unregister every binding while the user is recording a new shortcut in
 /// the UI, so no existing shortcut can fire — or swallow the keystrokes —
 /// mid-capture. The "cancel" binding is untouched: it is managed dynamically
