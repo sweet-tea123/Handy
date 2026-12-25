@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { formatKeyCombination } from "../../lib/utils/keyboard";
 import { notify } from "@/stores/noticeStore";
 import { ResetButton } from "../ui/ResetButton";
@@ -56,16 +57,36 @@ export const ShortcutInput: React.FC<ShortcutInputProps> = ({
     const load = () => {
       invoke<string | null>("get_xdg_bound_description", { id: shortcutId })
         .then((description) => {
-          if (alive) setPortalTrigger(description);
+          if (!alive) return;
+          if (!description) {
+            setPortalTrigger(null);
+            return;
+          }
+          // The portal reports a localized sentence like "Press <Control>space".
+          // Take the <modifier> groups and the trailing key, ignore the prose,
+          // so the result does not depend on the desktop's language.
+          const groups = description.match(/<[^>]+>/g);
+          if (!groups) {
+            setPortalTrigger(description);
+            return;
+          }
+          const key = description
+            .slice(description.lastIndexOf(">") + 1)
+            .trim();
+          const parts = [...groups.map((g) => g.slice(1, -1)), key];
+          setPortalTrigger(parts.filter(Boolean).join(" + "));
         })
         .catch(console.error);
     };
     load();
-    // The portal's dialog is a separate window; refocusing ours means it closed.
+    // Pushed by the backend whenever the reported triggers change.
+    const unlisten = listen("xdg-shortcuts-changed", load);
+    // Belt and braces: the dialog is a separate window, so refocus means it closed.
     window.addEventListener("focus", load);
     return () => {
       alive = false;
       window.removeEventListener("focus", load);
+      unlisten.then((fn) => fn());
     };
   }, [isPortal, shortcutId]);
 
