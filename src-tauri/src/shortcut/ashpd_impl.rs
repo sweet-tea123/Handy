@@ -38,7 +38,7 @@ mod linux_impl {
     use futures_util::StreamExt;
     use log::{debug, error, info, warn};
     use std::sync::Mutex;
-    use tauri::AppHandle;
+    use tauri::{AppHandle, Emitter};
     use tokio::sync::mpsc;
 
     use crate::settings::{get_settings, ShortcutBinding};
@@ -324,6 +324,7 @@ mod linux_impl {
         match bind_session(&current_bindings, proxy).await {
             BindOutcome::Bound(session) => {
                 *current_session = Some(session);
+                emit_descriptions_changed(app);
                 Ok(())
             }
             BindOutcome::Declined => {
@@ -487,6 +488,7 @@ mod linux_impl {
                             }
                         }
                     }
+                    emit_descriptions_changed(&app);
                     debug!("XDG shortcuts changed in the portal; updated reported triggers");
                 }
                 Some(owner) = owner_changed.next() => {
@@ -540,6 +542,15 @@ mod linux_impl {
             .iter()
             .find(|(id, _)| id == shortcut_id)
             .map(|(_, description)| description.clone())
+    }
+
+    /// Tell the UI the reported triggers changed. Without this it only re-reads
+    /// on mount or window focus, so a bind that completes after the settings
+    /// panel opens would leave a stale value on screen.
+    fn emit_descriptions_changed(app: &AppHandle) {
+        if let Err(e) = app.emit("xdg-shortcuts-changed", ()) {
+            debug!("Failed to emit xdg-shortcuts-changed: {e}");
+        }
     }
 
     fn send_command(cmd: Command) -> Result<(), String> {
