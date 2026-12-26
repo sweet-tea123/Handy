@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: 2026 AerynOS Developers
+# SPDX-License-Identifier: MPL-2.0
+
+name        : handy-fork
+version     : "0.10.3"
+release     : 3
+homepage    : https://github.com/sweet-tea123/Handy
+upstreams   :
+    - https://github.com/sweet-tea123/Handy/releases/download/v0.10.3-fork.3/handy-fork-linux-x86_64.tar.gz:
+        hash: 8a9b012d9d03841038787f476320d13727cb45d6631f02bc3070f68c984d85c4
+summary     : Forked offline speech-to-text application
+description : |
+    A customized, natively integrated build of Handy for AerynOS.
+license     : MIT
+rundeps     :
+    - gtk-layer-shell
+    - openssl
+install     : |
+    %install_dir %(installroot)/usr/
+    cp -a * %(installroot)/usr/
